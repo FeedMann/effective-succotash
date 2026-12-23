@@ -1,0 +1,305 @@
+
+Testing it showed that two of my "stronger" claims were overstated. Here src is your latest zip and src2 is the first one.
+
+Claim	Verdict
+Separate render thread	holds
+HDR post chain	holds
+Safer handles	overstated
+Cheaper sorting	only with many draws
+
+1. Render thread: src has one
+
+src/renderer/glbgfx.cpp:392
+
+cpp
+renderThread = std::thread(&Renderer::Impl::renderThreadMain, this);
+
+
+
+
+Reading Device.h did turn up another clue. It has a DX11-Durango comment (Durango was the Xbox One's codename) and a DeviceVR class.
+
+
+
+(Remove the Durango comment its useless and the DeviceVR class)
+
+
+
+Why one needs GLEW and the other doesn't: OpenGL functions have to be looked up while the program runs. src2 lets the GLEW library do that. src does it itself, with a table in renderer/gl_api.h and plat::GetProcAddress.
+
+Can you copy that? It looks like your own code, so yes if you have the rights to src. You'd also need the Khronos header glcorearb.h.
+
+Its table has about 96 entries, while src2's GL folder mentions about 133 gl... names, so expect to add some.
+Replace the GLEW_* feature checks with extension checks. A comment in HeadersGL.h already describes this plan.
+
+
+
+
+remove every FFlag::RenderVR leftovers 
+
+render/gpu/backend uses names like FFlag, DFFlag, FLog and a comment about former FASTFLAG macros.
+
+(or if its still FFlag used rename them to something different)
+
++
+
+The current lists have many names built the same way, starting FFlagGraphics..., FFlagGraphicsGL... or FFlagDebugGraphics..., including one about reporting on graphics memory leaks.
+
+FASTFLAG comment, and the file defines FLog, FFlag and DFFlag.
+
+
+ Change this style to something completely else (like reporting the graphics memory something easier to maintain and FFlag to something else completely)
+
+
+
+What src has that src2 seems to lack
+
+its own GL loader
+a separate render thread
+
+
+
+
+
+
+
+
+I searched src2 for thread creation, leaving out third-party libraries. The only hits were in audio (audio/snd/snd_port.c:68 and :139).
+
+2. HDR: src has a fuller chain
+
+src/renderer/post_chain.cpp:161
+
+cpp
+bool ok = createTarget(scene_, width, height, GL_RGBA16F);
+
+It also has bloom targets (line 189) and auto exposure. src2 has ACES tone mapping (shaders-core33.h:266) and a glow effect with its own bloom, but its comments say auto exposure was removed on purpose (line 366).
+
+3. Handles: different, not clearly safer
+
+src checks a generation number (glbgfx.cpp:111):
+
+cpp
+words[idx].load(std::memory_order_acquire) == (gen | kSlotAlive);
+
+src2 holds resources by std::shared_ptr, so a resource stays alive while something still points to it. That also prevents stale use. The handles in src suit passing work between threads.
+
+4. Sorting: it depends on the draw count
+
+src uses a radix sort (frame_packet.cpp:181) and src2 uses std::stable_sort (FullRenderer.cpp:137). I timed the radix function against stable_sort on random keys:
+
+
+Where this one (src.zip) is stronger
+
+A separate render thread. The game records each frame into a packet and another thread does the GL work. I didn't see that in src2.
+Safer resource handles. Each has a generation number, so a stale one can't silently point to whatever reused its slot.
+Cheaper draw ordering. Draws are sorted by 64-bit keys with a radix sort.
+A built-in HDR chain: auto exposure, bloom and a filmic curve.
+
+
+
+
+Bottom line: src is better set up for heavy scenes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Yes, you can combine them: use stable_sort for small lists, and for big ones a radix sort that skips useless passes. If every draw has the same value in one byte of the key, that pass changes nothing.
+
+In radixSort64, right after the counting loop:
+
+cpp
+// every key has the same byte here, so nothing would move
+if (offsets[static_cast<std::uint8_t>(sourceKeys[0] >> shift)] == count) continue;
+
+A skipped pass can leave the result in the temporary buffers, so replace the two asserts at the end with:
+
+cpp
+if (sourceKeys != keys) {
+  std::copy(sourceKeys, sourceKeys + count, keys);
+  std::copy(sourceValues, sourceValues + count, values);
+}
+
+Add #include <algorithm> too. I tested this in a separate copy, not inside your engine, using made-up keys shaped roughly like draw keys:
+
+Draws	Radix	Radix with skip	stable_sort
+100	3.2 µs	2.4 µs	0.7 µs
+1,000	26 µs	19 µs	25 µs
+10,000	264 µs	199 µs	580 µs
+100,000	3,461 µs	2,350 µs	7,592 µs
+
+The skip made radix about 25–30% faster. The cutoff for switching to stable_sort falls somewhere below 1,000 here, but it depends on your keys and CPU.
+
+Is it worth it? Probably not much. Even at 10,000 draws you save about 0.07 ms, under 1% of a frame at 120 fps. Profile a real scene first. If rendering is the slow part, fewer draw calls (instancing or batching) and fewer shader and texture switches will likely gain more than a faster sort.
+
+
+
+
+
+
+
+
+Worth taking into B
+
+Load, then swap: build the new map fully, and only then destroy the old one.
+World culling: split the world by texture and 1024-unit cube, and draw only what the camera sees.
+One draw list: scene → plain list of draw items → cull → sort → GPU. One path, no hand-written side passes.
+Culling stage with no GPU code (IVRenderView).
+Handles instead of pointers for meshes, materials and models, with no GL types in public headers.
+Level listeners: systems hear "loading" and "shutting down" instead of being called by name.
+Strict materials: one place turns keys into GPU state, unknown keys get reported, and inherit loops are caught.
+Flip winding for mirrored models.
+Safe files: block .. and absolute paths, write to a temp file then rename, keep user files separate.
+Small ones: loading-screen progress, decals kept in one mesh, one draw per effect material, running without a GPU for tests.
+
+Don't take: its sort key (broken), or the render thread with 3 frame packets (hard on web).
+
+
+
+
+Entity placement  Built column-major, turned into rows (RowWorld34), turned back for GL  how to fix  No, it could be built as rows directly
+
+Viewmodel view-projection  Built column-major, ToRowMajor, transposed back in ShaderGL No, a pure round trip 
+
+
+
+A real bug I found, which my report missed: BuildSceneView.cpp lines 151–153 read a model's position from world34[9], [10], [11]. In row-major it is [3], [7], [11], so model depth is wrong. It barely shows now because bucketed models aren't drawn, but it will break translucent sorting once they are. It's a one-line-per-axis fix, and I can do it along with the weapon and map loading.
+
+
+
+
+
+Env probe isn't recaptured after a map change, so the new map reflects the old one.
+Stencil can switch off silently when depth state changes between draws, which could break effects that rely on it.
+Hitches: materials load from disk in the middle of a frame, the first time they're used.
+Model limit: anything past 160 model draws is dropped.
+
+These bite as the game grows
+
+Models are never released between maps.
+Textures still used by models can be evicted and then uploaded twice.
+Two-sided by default: every model surface draws both sides, which wastes GPU time.
+The shader key is ignored on models, and the world ignores .mat files. This matters most for adding new looks.
+String work on every draw costs CPU, especially on the web.
+
+
+
+
+
+Materials like A's .cmt
+
+Yes, but copy the behaviour, not the file format. B's .mat already has strict parsing, inherit and more stages. What it needs:
+
+the material chooses the pass (opaque, translucent, and so on)
+back-face culling by default, with two-sided set explicitly
+the world reads materials too
+the shader key is respected on models
+
+
+
+VFS: B's needs tightening, not replacing
+
+B has two path resolvers, GameDir (finds the content folder) and pvfs (reads files). On the web, loose files are preloaded and saves go to IndexedDB, which works, so keep that.
+
+What I'd change:
+
+One set of rules: GameDir picks the root once, and only pvfs opens files.
+One root: GameDir has six places to search and pvfs also tries the working directory. A stray file can win without you noticing.
+Block .. and absolute paths for game assets.
+Safe saves on desktop: write a temp file, then rename.
+Lowercase filenames everywhere. The browser's file system cares about case and Windows usually doesn't.
+
+A uses the vfspp library. You don't need it for any of this.
+
+Materials and content
+
+B looks for a model's material in several places (the model's folder, flat materials/, the path stored in the model, the mesh name). That makes it hard to know which file you're editing.
+
+I'd use one layout, where the folder says what the thing is:
+
+content/
+  gameinfo.txt
+  maps/
+  models/soldier.vbmod, soldier.animset, soldier.phys
+  anims/<rig>/<group>/*.vbanim
+  materials/models/soldier/body.mat
+  materials/world/brick.mat
+  materials/ui/headhunt/card_ash.mat
+  textures/models/soldier/body.ctex
+  textures/world/brick.ctex
+
+And simple rules:
+
+A material's name is its path: models/soldier/body means materials/models/soldier/body.mat.
+One lookup. If it's missing, show the pink error material and log the name.
+Shared settings go in a base file you inherit from, such as materials/base/model.mat.
+World textures get a material too, so brick can set blend, cull and shader.
+
+
+For stalls in B, look at these first:
+
+Materials and textures loading mid-frame the first time they're seen. Load them all during the map load.
+String building and lookups on every draw. Look them up once and keep the handle.
+
+
+Also change the engine to have One place that owns window and video settings
+
+
+One draw path: models go through the passes, like the world does.
+Sorting: opaque by shader, material and mesh; translucent back to front.
+World culling. I'd expect a big win on large maps.
+Materials: the material picks the pass, back-face culling by default, and load everything during the map load.
+Then only if the numbers say so: instancing for static props.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
